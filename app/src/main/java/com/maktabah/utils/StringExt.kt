@@ -4,6 +4,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.ParagraphStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDirection
+import com.maktabah.models.SnippetResult
 
 val arabicDigits = listOf("٠", "١", "٢", "٣", "٤", "٥", "٦", "٧", "٨", "٩")
 
@@ -452,7 +453,13 @@ fun String.stemArabicLight10(): String = ArabicLightStemmer.stemText(this)
 
 // ─── Arabic Matching Ranges & Snippet Around ──────────────────────────────────
 
-data class RangeWithIndex(val range: IntRange, val keywordIndex: Int)
+data class RangeWithIndex(
+    val range: IntRange,
+    val keywordIndex: Int,
+    val wordStartIdx: Int = -1,
+    val wordEndIdx: Int = -1,
+    val isExactOrPrefix: Boolean = false,
+)
 
 /**
  * Returns all IntRanges in `this` string that match any of the given Arabic keywords or multi-word phrases,
@@ -502,6 +509,15 @@ fun String.findArabicMatchingRangesWithIndex(keywords: List<String>): List<Range
     val ranges = mutableListOf<RangeWithIndex>()
 
     fun coreWord(s: String): String = s.stemArabicLight10()
+
+    fun isExactOrArticleMatch(text: String, query: String): Boolean {
+        if (text == query) return true
+        val diff = text.length - query.length
+        if (diff !in 1..3 || !text.endsWith(query)) return false
+        return text.substring(0, diff) in setOf(
+            "ال", "و", "ف", "ب", "ك", "ل", "وال", "بال", "فال", "كال", "لل",
+        )
+    }
 
     fun normalizeToken(token: CharSequence): String {
         val norm = StringBuilder()
@@ -571,6 +587,7 @@ fun String.findArabicMatchingRangesWithIndex(keywords: List<String>): List<Range
         if (m <= textWords.size) {
             for (i in 0..textWords.size - m) {
                 var sequenceMatches = true
+                var isExactOrPrefix = true
                 for (j in 0 until m) {
                     val tw = textWords[i + j]
                     val qw = queryWords[j]
@@ -578,6 +595,7 @@ fun String.findArabicMatchingRangesWithIndex(keywords: List<String>): List<Range
                         sequenceMatches = false
                         break
                     }
+                    if (!isExactOrArticleMatch(tw.text, qw.norm)) isExactOrPrefix = false
                 }
 
                 if (sequenceMatches) {
@@ -598,7 +616,15 @@ fun String.findArabicMatchingRangesWithIndex(keywords: List<String>): List<Range
                         if (rawUtf16End > rawUtf16Start) {
                             val range = IntRange(rawUtf16Start, rawUtf16End - 1)
                             if (!ranges.any { it.range == range && it.keywordIndex == keywordIndex }) {
-                                ranges.add(RangeWithIndex(range, keywordIndex))
+                                ranges.add(
+                                    RangeWithIndex(
+                                        range = range,
+                                        keywordIndex = keywordIndex,
+                                        wordStartIdx = i,
+                                        wordEndIdx = i + m - 1,
+                                        isExactOrPrefix = isExactOrPrefix,
+                                    ),
+                                )
                             }
                         }
                     }
@@ -611,119 +637,159 @@ fun String.findArabicMatchingRangesWithIndex(keywords: List<String>): List<Range
     return ranges
 }
 
-/**
- * Mengambil potongan teks di sekitar keyword yang ditemukan.
- * - keywords: List kata kunci yang dicari.
- * - contextLength: Jumlah karakter sebelum dan sesudah keyword.
- */
-fun String.snippetAround(keywords: List<String>, contextLength: Int = 60): String {
-    val ranges = findArabicMatchingRanges(keywords)
-    val firstRange = ranges.firstOrNull()
-    if (firstRange == null) {
-        val limit = minOf(this.length, contextLength * 2)
-        return this.substring(0, limit)
-            .replace("\\n", " ")
-            .replace("\n", " ")
-            .replace("\r", " ")
-            .replace(WHITESPACE_REGEX, " ")
-            .trim()
-    }
+private data class SnippetWindow(
+    val range: IntRange,
+    val score: Int,
+)
 
-    var startIdx = maxOf(0, firstRange.first - contextLength)
-    var endIdx = minOf(this.length, firstRange.last + 1 + contextLength)
-
-    if (startIdx > 0) {
-        val spaceIdx = this.lastIndexOf(' ', startIdx)
-        if (spaceIdx != -1) {
-            startIdx = spaceIdx + 1
-        }
-    }
-    if (endIdx < this.length) {
-        val spaceIdx = this.indexOf(' ', endIdx)
-        if (spaceIdx != -1) {
-            endIdx = spaceIdx
-        }
-    }
-
-    var cleanSnippet = this.substring(startIdx, endIdx)
-        .replace("\\n", " ")
-        .replace("\n", " ")
-        .replace("\r", " ")
-        .replace(WHITESPACE_REGEX, " ")
-        .trim()
-
-    if (startIdx > 0) {
-        cleanSnippet = "...$cleanSnippet"
-    }
-    if (endIdx < this.length) {
-        cleanSnippet = "$cleanSnippet..."
-    }
-
-    return cleanSnippet
+/** Returns up to three high-signal, non-overlapping snippets around matching clusters. */
+fun String.snippetAround(keywords: List<String>, contextLength: Int = 60): SnippetResult {
+    val hits = findArabicMatchingRangesWithIndex(keywords).sortedBy { it.range.first }
+    if (hits.isEmpty()) return fallbackPrefixSnippet(contextLength)
+    return buildMultiWindowSnippet(buildAroundWindows(hits, contextLength), contextLength)
 }
 
-fun String.snippetNear(keywords: List<String>, nearDistance: Int, contextLength: Int = 60): String {
-    val rangesWithIndex = findArabicMatchingRangesWithIndex(keywords)
-    if (rangesWithIndex.isEmpty()) {
-        val limit = minOf(this.length, contextLength * 2)
-        return this.substring(0, limit).replace(WHITESPACE_REGEX, " ").trim()
-    }
+private fun String.buildAroundWindows(
+    sortedHits: List<RangeWithIndex>,
+    contextLength: Int,
+): List<SnippetWindow> {
+    val windows = mutableListOf<SnippetWindow>()
+    val maxSpan = contextLength * 2
+    var i = 0
 
-    val sortedRanges = rangesWithIndex.sortedBy { it.range.first }
-    val uniqueKeywordsCount = sortedRanges.map { it.keywordIndex }.toSet().size
-    var bestStartIdx: Int? = null
-    var bestEndIdx: Int? = null
-    var foundCluster = false
+    while (i < sortedHits.size) {
+        val start = sortedHits[i].range.first
+        var endExclusive = sortedHits[i].range.last + 1
+        var keywordMask = 1L shl sortedHits[i].keywordIndex.coerceAtMost(62)
+        var exactBonus = if (sortedHits[i].isExactOrPrefix) 1 else 0
+        var j = i + 1
 
-    if (uniqueKeywordsCount > 1) {
-        val validRanges = filterRangesForNearMode(rangesWithIndex, uniqueKeywordsCount, nearDistance)
-        if (validRanges.isNotEmpty()) {
-            val sortedValid = validRanges.sortedBy { it.first }
-            bestStartIdx = sortedValid.first().first
-            bestEndIdx = sortedValid.last().last + 1
-            foundCluster = true
+        while (j < sortedHits.size) {
+            val nextEnd = sortedHits[j].range.last + 1
+            if (nextEnd - start > maxSpan) break
+            endExclusive = nextEnd
+            keywordMask = keywordMask or (1L shl sortedHits[j].keywordIndex.coerceAtMost(62))
+            if (sortedHits[j].isExactOrPrefix) exactBonus++
+            j++
         }
+
+        windows += SnippetWindow(
+            range = start until endExclusive,
+            score = java.lang.Long.bitCount(keywordMask) * 1000 + exactBonus * 100,
+        )
+        i = j
     }
 
-    if (!foundCluster) {
-        bestStartIdx = sortedRanges[0].range.first
-        bestEndIdx = sortedRanges[0].range.last + 1
-    }
+    return windows
+}
 
-    val targetStart = bestStartIdx ?: 0
-    val targetEnd = bestEndIdx ?: 0
-
-    var startIdx = maxOf(0, targetStart - contextLength)
-    var endIdx = minOf(this.length, targetEnd + contextLength)
-
-    if (startIdx > 0) {
-        val spaceIdx = this.lastIndexOf(' ', startIdx)
-        if (spaceIdx != -1) {
-            startIdx = spaceIdx + 1
-        }
-    }
-    if (endIdx < this.length) {
-        val spaceIdx = this.indexOf(' ', endIdx)
-        if (spaceIdx != -1) {
-            endIdx = spaceIdx
-        }
-    }
-
-    var cleanSnippet = this.substring(startIdx, endIdx)
+private fun String.fallbackPrefixSnippet(contextLength: Int): SnippetResult {
+    val limit = minOf(length, (contextLength * 2).coerceAtLeast(0))
+    val text = substring(0, limit)
         .replace("\\n", " ")
         .replace("\n", " ")
         .replace("\r", " ")
         .replace(WHITESPACE_REGEX, " ")
         .trim()
+    return SnippetResult(text = text, remainingCount = 0)
+}
 
-    if (startIdx > 0) {
-        cleanSnippet = "...$cleanSnippet"
+private fun String.buildSnippetString(target: IntRange, contextLength: Int): String {
+    val targetEndExclusive = target.last + 1
+    var start = maxOf(0, target.first - contextLength)
+    var end = minOf(length, targetEndExclusive + contextLength)
+
+    if (start > 0) {
+        val spaceIndex = lastIndexOf(' ', start)
+        if (spaceIndex >= 0) start = spaceIndex + 1
     }
-    if (endIdx < this.length) {
-        cleanSnippet = "$cleanSnippet..."
+    if (end < length) {
+        val spaceIndex = indexOf(' ', end)
+        if (spaceIndex >= 0) end = spaceIndex
     }
 
-    return cleanSnippet
+    var snippet = substring(start, end)
+        .replace("\\n", " ")
+        .replace("\n", " ")
+        .replace("\r", " ")
+        .replace(WHITESPACE_REGEX, " ")
+        .trim()
+    if (start > 0) snippet = "...$snippet"
+    if (end < length) snippet = "$snippet..."
+    return snippet
+}
+
+private fun String.buildMultiWindowSnippet(
+    windows: List<SnippetWindow>,
+    baseContextLength: Int,
+): SnippetResult {
+    if (windows.isEmpty()) return fallbackPrefixSnippet(baseContextLength)
+
+    val sorted = windows.sortedWith(compareByDescending<SnippetWindow> { it.score }.thenBy { it.range.first })
+    val accepted = mutableListOf<IntRange>()
+    val minGap = baseContextLength.coerceAtLeast(0)
+
+    for (window in sorted) {
+        val overlaps = accepted.any { existing ->
+            window.range.first < existing.last + 1 + minGap &&
+                existing.first < window.range.last + 1 + minGap
+        }
+        if (!overlaps) accepted += window.range
+    }
+
+    val selected = accepted.take(3)
+    if (selected.isEmpty()) return fallbackPrefixSnippet(baseContextLength)
+    val perClusterContext = when (selected.size) {
+        1 -> baseContextLength
+        2 -> maxOf(25, baseContextLength / 2)
+        else -> maxOf(18, baseContextLength / 3)
+    }
+    val text = selected.joinToString(" ~ ") { buildSnippetString(it, perClusterContext) }
+    return SnippetResult(
+        text = text,
+        remainingCount = (accepted.size - selected.size).coerceAtLeast(0),
+    )
+}
+
+fun String.snippetNear(
+    keywords: List<String>,
+    nearDistance: Int,
+    contextLength: Int = 60,
+): SnippetResult {
+    val hits = findArabicMatchingRangesWithIndex(keywords).sortedBy { it.range.first }
+    if (hits.isEmpty()) return fallbackPrefixSnippet(contextLength)
+
+    val uniqueKeywordCount = hits.map { it.keywordIndex }.toSet().size
+    if (uniqueKeywordCount <= 1) {
+        return buildMultiWindowSnippet(buildAroundWindows(hits, contextLength), contextLength)
+    }
+
+    val maxAllowedDistance = nearDistance * (uniqueKeywordCount - 1) + 5
+    val windows = mutableListOf<SnippetWindow>()
+    for (i in hits.indices) {
+        var keywordMask = 0L
+        var exactMask = 0L
+        for (j in i until hits.size) {
+            val bit = 1L shl hits[j].keywordIndex.coerceAtMost(62)
+            keywordMask = keywordMask or bit
+            if (hits[j].isExactOrPrefix) exactMask = exactMask or bit
+            if (java.lang.Long.bitCount(keywordMask) != uniqueKeywordCount) continue
+
+            val wordsBetween = maxOf(0, hits[j].wordStartIdx - hits[i].wordEndIdx - 1)
+            if (wordsBetween <= maxAllowedDistance) {
+                windows += SnippetWindow(
+                    range = hits[i].range.first..hits[j].range.last,
+                    score = java.lang.Long.bitCount(exactMask) * 1000 - wordsBetween,
+                )
+            }
+            break
+        }
+    }
+
+    if (windows.isEmpty()) {
+        return buildMultiWindowSnippet(listOf(SnippetWindow(hits.first().range, 0)), contextLength)
+    }
+    return buildMultiWindowSnippet(windows, contextLength)
 }
 
 fun String.filterRangesForNearMode(rangesWithIndex: List<RangeWithIndex>, keywordsCount: Int, nearDistance: Int): List<IntRange> {

@@ -7,6 +7,7 @@ import com.maktabah.database.SQLiteDB
 import com.maktabah.database.ZstdContextPool
 import com.maktabah.database.decompressBlob
 import com.maktabah.models.SearchMode
+import com.maktabah.models.SnippetResult
 import com.maktabah.ui.search.computeArabicHighlightRanges
 import com.maktabah.utils.cleaningLineBreaks
 import com.maktabah.utils.convertToArabicDigits
@@ -14,9 +15,13 @@ import com.maktabah.utils.snippetAround
 import com.maktabah.utils.snippetNear
 import com.maktabah.utils.stripSpanTags
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 internal class RefCountedDbPool<T : Any>(
     private val maxEntries: Int = 8,
@@ -89,16 +94,44 @@ internal class RefCountedDbPool<T : Any>(
     }
 }
 
+internal data class CachedSearchHit(
+    val snippet: String,
+    val chapterTitle: String?,
+    val remainingCount: Int = 0,
+)
+
+private data class ChapterIndexKey(
+    val archivePath: String,
+    val bookId: Int,
+)
+
 object SearchHitResolver {
-    private val cache = LruCache<Long, String>(1000)
+    // Snippet is query-dependent -> keyed per (content, query). Chapter title is content-only -> keyed by packedId.
+    private val snippetCache = LruCache<String, SnippetResult>(1000)
+    private val chapterTitleCache = LruCache<Long, String>(1000)
+    private val chapterIndexCache = LruCache<ChapterIndexKey, CachedChapterEntries>(100)
     private val highlightCache = LruCache<String, Pair<String, List<IntRange>>>(1000)
     private val dbPool = RefCountedDbPool<SQLiteDB>(maxEntries = 8) { db -> db.close() }
+    private val inFlightHits = ConcurrentHashMap<String, CompletableDeferred<CachedSearchHit?>>()
+    private val chapterIndexLocks = Array(64) { Any() }
+    private val cacheGeneration = AtomicInteger(0)
 
-    fun getCachedSnippet(packedId: Long): String? = cache.get(packedId)
-
-    fun putCachedSnippet(packedId: Long, snippet: String) {
-        cache.put(packedId, snippet)
+    /**
+     * Returns the query-scoped snippet hit. [CachedSearchHit.chapterTitle] may be null while the
+     * chapter title is still being resolved; callers should read it independently via
+     * [getCachedChapterTitle] so a snippet miss does not hide an already-cached title.
+     */
+    internal fun getCachedHit(
+        packedId: Long,
+        searchKeywords: List<String>,
+        mode: SearchMode,
+        nearDistance: Int,
+    ): CachedSearchHit? {
+        val snippet = snippetCache.get(buildHighlightKey(packedId, searchKeywords, mode, nearDistance)) ?: return null
+        return CachedSearchHit(snippet.text, chapterTitleCache.get(packedId), snippet.remainingCount)
     }
+
+    internal fun getCachedChapterTitle(packedId: Long): String? = chapterTitleCache.get(packedId)
 
     private fun buildHighlightKey(
         packedId: Long,
@@ -138,74 +171,264 @@ object SearchHitResolver {
 
     fun invalidateArchive(archivePath: String, bookIds: Set<Int> = emptySet()) {
         dbPool.evict(archivePath)
+        cacheGeneration.incrementAndGet()
         if (bookIds.isEmpty()) {
-            cache.evictAll()
+            snippetCache.evictAll()
+            chapterTitleCache.evictAll()
+            chapterIndexCache.evictAll()
             highlightCache.evictAll()
+            cancelFlightsFor(null)
             return
         }
-        for (packedId in cache.snapshot().keys) {
+        for (key in snippetCache.snapshot().keys) {
+            if (packedIdOf(key)?.let { (it ushr 32).toInt() in bookIds } == true) {
+                snippetCache.remove(key)
+            }
+        }
+        for (packedId in chapterTitleCache.snapshot().keys) {
             if ((packedId ushr 32).toInt() in bookIds) {
-                cache.remove(packedId)
+                chapterTitleCache.remove(packedId)
             }
         }
         for (key in highlightCache.snapshot().keys) {
-            val sep = key.indexOf(':')
-            val packedId = if (sep > 0) key.substring(0, sep).toLongOrNull() else null
-            if (packedId != null && (packedId ushr 32).toInt() in bookIds) {
+            if (packedIdOf(key)?.let { (it ushr 32).toInt() in bookIds } == true) {
                 highlightCache.remove(key)
+            }
+        }
+        val normalizedPath = File(archivePath).absolutePath
+        for (key in chapterIndexCache.snapshot().keys) {
+            if (key.archivePath == normalizedPath && key.bookId in bookIds) {
+                chapterIndexCache.remove(key)
+            }
+        }
+        cancelFlightsFor(bookIds)
+    }
+
+    private fun packedIdOf(key: String): Long? {
+        val sep = key.indexOf(':')
+        return if (sep > 0) key.substring(0, sep).toLongOrNull() else null
+    }
+
+    /** Make in-flight resolutions stop waiting on now-invalid data so they re-resolve. */
+    private fun cancelFlightsFor(bookIds: Set<Int>?) {
+        for ((key, deferred) in inFlightHits) {
+            val packedId = packedIdOf(key) ?: continue
+            if (bookIds == null || (packedId ushr 32).toInt() in bookIds) {
+                inFlightHits.remove(key, deferred)
+                deferred.complete(null)
             }
         }
     }
 
     fun clearCache() {
-        cache.evictAll()
+        cacheGeneration.incrementAndGet()
+        snippetCache.evictAll()
+        chapterTitleCache.evictAll()
+        chapterIndexCache.evictAll()
         highlightCache.evictAll()
         dbPool.evictAll()
+        cancelFlightsFor(null)
     }
 
-    suspend fun resolveSnippet(
+    internal suspend fun resolveHit(
         context: Context,
         bookId: Int,
         contentId: Int,
         archiveId: Int,
         searchKeywords: List<String>,
         mode: SearchMode,
-        nearDistance: Int
-    ): String = withContext(Dispatchers.IO) {
+        nearDistance: Int,
+        cachedSnippet: SnippetResult? = null,
+    ): CachedSearchHit? = withContext(Dispatchers.IO) {
         coroutineContext.ensureActive()
         val packedId = (bookId.toLong() shl 32) or (contentId.toLong() and 0xFFFFFFFFL)
-        val cached = cache.get(packedId)
-        if (cached != null) {
-            if (getCachedHighlightRanges(packedId, cached, searchKeywords, mode, nearDistance) == null) {
-                val ranges = computeArabicHighlightRanges(cached, searchKeywords, mode, nearDistance)
-                highlightCache.put(buildHighlightKey(packedId, searchKeywords, mode, nearDistance), cached to ranges)
+        val queryKey = buildHighlightKey(packedId, searchKeywords, mode, nearDistance)
+
+        if (cachedSnippet != null && cachedSnippet.text.isNotEmpty()) {
+            snippetCache.put(queryKey, cachedSnippet)
+        }
+
+        while (true) {
+            coroutineContext.ensureActive()
+            val generation = cacheGeneration.get()
+            val cachedSnippetResult = snippetCache.get(queryKey)
+            val cachedChapterTitle = chapterTitleCache.get(packedId)
+            if (cachedSnippetResult != null && cachedChapterTitle != null) {
+                if (cacheGeneration.get() == generation) {
+                    cacheHighlightRanges(packedId, cachedSnippetResult.text, searchKeywords, mode, nearDistance)
+                }
+                return@withContext CachedSearchHit(
+                    snippet = cachedSnippetResult.text,
+                    chapterTitle = cachedChapterTitle,
+                    remainingCount = cachedSnippetResult.remainingCount,
+                )
             }
-            return@withContext cached
+
+            val deferred = CompletableDeferred<CachedSearchHit?>()
+            val existingFlight = inFlightHits.putIfAbsent(queryKey, deferred)
+            if (existingFlight != null) {
+                val shared = existingFlight.await()
+                if (shared != null) return@withContext shared
+                // Leader failed or was cancelled: take over instead of returning null.
+                inFlightHits.remove(queryKey, existingFlight)
+                continue
+            }
+
+            try {
+                val actualArchiveId = if (archiveId > 0) {
+                    archiveId
+                } else {
+                    BookArchiveIntegrator.getArchiveIdForBook(context, bookId) ?: 0
+                }
+                val archiveFile = File(context.filesDir, "$actualArchiveId.sqlite")
+                val snippetResult = when {
+                    cachedSnippetResult != null -> cachedSnippetResult
+                    cachedSnippet != null && cachedSnippet.text.isNotEmpty() -> cachedSnippet
+                    !archiveFile.exists() -> SnippetResult("")
+                    else -> {
+                        coroutineContext.ensureActive()
+                        val rawNass = fetchSingleNass(archiveFile, bookId, contentId).orEmpty()
+                        if (rawNass.isBlank()) {
+                            SnippetResult("")
+                        } else {
+                            val normalized = rawNass.cleaningLineBreaks().stripSpanTags().convertToArabicDigits()
+                            if (mode == SearchMode.NEAR) {
+                                normalized.snippetNear(searchKeywords, nearDistance, contextLength = 60)
+                            } else {
+                                normalized.snippetAround(searchKeywords, contextLength = 60)
+                            }
+                        }
+                    }
+                }
+
+                coroutineContext.ensureActive()
+                val chapterTitle = cachedChapterTitle ?: if (archiveFile.exists()) {
+                    lookupChapterTitle(archiveFile, bookId, contentId, generation)
+                } else {
+                    "-"
+                }
+
+                // Skip cache writes if an invalidation raced with this resolution.
+                val stillValid = cacheGeneration.get() == generation
+                if (stillValid) {
+                    if (snippetResult.text.isNotEmpty()) {
+                        snippetCache.put(queryKey, snippetResult)
+                    }
+                    if (chapterTitle != null) {
+                        chapterTitleCache.put(packedId, chapterTitle)
+                    }
+                }
+
+                val resolved = CachedSearchHit(
+                    snippet = snippetResult.text,
+                    chapterTitle = chapterTitle,
+                    remainingCount = snippetResult.remainingCount,
+                )
+                if (stillValid) {
+                    cacheHighlightRanges(packedId, resolved.snippet, searchKeywords, mode, nearDistance)
+                }
+                deferred.complete(resolved)
+                return@withContext resolved
+            } catch (cancelled: CancellationException) {
+                // Do not propagate the leader's cancellation to followers awaiting this flight.
+                deferred.complete(null)
+                throw cancelled
+            } catch (_: Exception) {
+                deferred.complete(null)
+                return@withContext null
+            } finally {
+                inFlightHits.remove(queryKey, deferred)
+            }
         }
+        // Unreachable: every path returns from within the loop above.
+        @Suppress("UNREACHABLE_CODE")
+        return@withContext null
+    }
 
-        val actualArchiveId = if (archiveId > 0) archiveId else (BookArchiveIntegrator.getArchiveIdForBook(context, bookId) ?: 0)
-        val archiveFile = File(context.filesDir, "$actualArchiveId.sqlite")
-        if (!archiveFile.exists()) return@withContext ""
-
+    internal suspend fun resolveChapterTitle(
+        context: Context,
+        bookId: Int,
+        contentId: Int,
+        archiveId: Int,
+    ): String? = withContext(Dispatchers.IO) {
         coroutineContext.ensureActive()
-        val rawNass = fetchSingleNass(archiveFile, bookId, contentId) ?: ""
-        if (rawNass.isBlank()) return@withContext ""
+        val packedId = (bookId.toLong() shl 32) or (contentId.toLong() and 0xFFFFFFFFL)
+        chapterTitleCache.get(packedId)?.let { return@withContext it }
 
-        coroutineContext.ensureActive()
-        val stripped = rawNass.cleaningLineBreaks().stripSpanTags()
-        val normalized = stripped.convertToArabicDigits()
-        val snippet = if (mode == SearchMode.NEAR) {
-            normalized.snippetNear(searchKeywords, nearDistance, contextLength = 60)
+        val generation = cacheGeneration.get()
+        val actualArchiveId = if (archiveId > 0) {
+            archiveId
         } else {
-            normalized.snippetAround(searchKeywords, contextLength = 60)
+            BookArchiveIntegrator.getArchiveIdForBook(context, bookId) ?: 0
         }
+        val archiveFile = File(context.filesDir, "$actualArchiveId.sqlite")
+        val title = if (archiveFile.exists()) {
+            lookupChapterTitle(archiveFile, bookId, contentId, generation)
+        } else {
+            "-"
+        }
+        if (title != null && cacheGeneration.get() == generation) {
+            chapterTitleCache.put(packedId, title)
+        }
+        title
+    }
 
-        cache.put(packedId, snippet)
-        if (snippet.isNotEmpty() && searchKeywords.isNotEmpty()) {
-            val ranges = computeArabicHighlightRanges(snippet, searchKeywords, mode, nearDistance)
-            highlightCache.put(buildHighlightKey(packedId, searchKeywords, mode, nearDistance), snippet to ranges)
+    private fun cacheHighlightRanges(
+        packedId: Long,
+        snippet: String,
+        searchKeywords: List<String>,
+        mode: SearchMode,
+        nearDistance: Int,
+    ) {
+        if (snippet.isEmpty() || searchKeywords.isEmpty()) return
+        val key = buildHighlightKey(packedId, searchKeywords, mode, nearDistance)
+        if (highlightCache.get(key)?.first == snippet) return
+        val ranges = computeArabicHighlightRanges(snippet, searchKeywords, mode, nearDistance)
+        highlightCache.put(key, snippet to ranges)
+    }
+
+    private fun lookupChapterTitle(
+        archiveFile: File,
+        bookId: Int,
+        contentId: Int,
+        generation: Int,
+    ): String? {
+        val key = ChapterIndexKey(archiveFile.absolutePath, bookId)
+        chapterIndexCache.get(key)?.let { return it.chapterTitle(contentId) ?: "-" }
+        val lock = chapterIndexLocks[(key.hashCode() and 0x7FFFFFFF) % chapterIndexLocks.size]
+        val index = synchronized(lock) {
+            chapterIndexCache.get(key) ?: loadChapterEntries(archiveFile, bookId)?.also { loaded ->
+                if (cacheGeneration.get() == generation) {
+                    chapterIndexCache.put(key, loaded)
+                }
+            }
+        } ?: return null
+        return index.chapterTitle(contentId) ?: "-"
+    }
+
+    private fun loadChapterEntries(archiveFile: File, bookId: Int): CachedChapterEntries? {
+        // Do not cache a failure to open the archive; a later attempt should retry.
+        val entry = acquireDb(archiveFile.absolutePath) ?: return null
+        val chapters = mutableListOf<ChapterEntry>()
+        try {
+            synchronized(entry.queryLock) {
+                entry.handle.prepare("SELECT id, tit FROM \"t$bookId\" ORDER BY id ASC;")?.use { stmt ->
+                    while (stmt.step() == SQLiteDB.SQLITE_ROW) {
+                        chapters += ChapterEntry(
+                            id = stmt.columnInt(0),
+                            title = stmt.columnText(1)?.trim()?.takeIf { it.isNotEmpty() },
+                        )
+                    }
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // A missing TOC table is valid for some imported books.
+        } finally {
+            dbPool.release(entry)
         }
-        snippet
+        return CachedChapterEntries(chapters)
     }
 
     private fun acquireDb(path: String): RefCountedDbPool.Entry<SQLiteDB>? {

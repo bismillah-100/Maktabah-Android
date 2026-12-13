@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.maktabah.R
 import com.maktabah.manager.LibraryDataManager
+import com.maktabah.models.BookResultGroup
 import com.maktabah.models.BooksData
 import com.maktabah.models.CategoryData
 import com.maktabah.models.FlatLibraryItem
@@ -14,7 +15,6 @@ import com.maktabah.models.SavedResultsItem
 import com.maktabah.models.SearchMode
 import com.maktabah.models.SearchResult
 import com.maktabah.search.SearchEngine
-import com.maktabah.search.SearchHitResolver
 import com.maktabah.utils.convertToArabicDigits
 import com.maktabah.utils.normalizeArabic
 import com.maktabah.utils.snippetAround
@@ -25,8 +25,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.mapLatest
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -40,6 +44,42 @@ class SearchViewModel : ViewModel() {
 
     private val _filteredSearchResults = MutableStateFlow<List<SearchResult>>(emptyList())
     val filteredSearchResults: StateFlow<List<SearchResult>> = _filteredSearchResults.asStateFlow()
+
+    private class BooksIndexSnapshot(
+        val booksById: Map<Int, BooksData>,
+    )
+
+    private val booksIndexFlow = MutableStateFlow<BooksIndexSnapshot?>(null)
+    private var fallbackBookName: String = ""
+
+    /** Groups results by book off the main thread (RULES.md Bab 1 & 3). */
+    val groupedSearchResults: StateFlow<List<BookResultGroup>> =
+        combine(_filteredSearchResults, booksIndexFlow) { results, snapshot -> results to snapshot }
+            .mapLatest { (results, snapshot) ->
+                withContext(Dispatchers.Default) { buildBookGroups(results, snapshot) }
+            }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    private fun buildBookGroups(
+        results: List<SearchResult>,
+        snapshot: BooksIndexSnapshot?,
+    ): List<BookResultGroup> {
+        if (results.isEmpty() || snapshot == null) return emptyList()
+        val booksById = snapshot.booksById
+        val resultsByBook = LinkedHashMap<Int, MutableList<SearchResult>>()
+        for (result in results) {
+            resultsByBook.getOrPut(result.bookId) { mutableListOf() }.add(result)
+        }
+        return resultsByBook.map { (bookId, groupResults) ->
+            val book = booksById[bookId]
+            BookResultGroup(
+                bookId = bookId,
+                bookName = book?.name ?: fallbackBookName,
+                archiveId = book?.archive ?: 0,
+                results = groupResults,
+            )
+        }
+    }
 
     private val _bookFilter = MutableStateFlow("")
     val bookFilter: StateFlow<String> = _bookFilter.asStateFlow()
@@ -122,6 +162,8 @@ class SearchViewModel : ViewModel() {
     ) {
         if (isInitialized) return
         isInitialized = true
+        fallbackBookName = context.getString(R.string.library_fallback_book_name)
+        booksIndexFlow.value = BooksIndexSnapshot(dataManager.booksById)
         loadHistory(context)
         loadPreferences(context)
 
@@ -309,6 +351,7 @@ class SearchViewModel : ViewModel() {
     }
 
     fun refreshData(dataManager: LibraryDataManager) {
+        booksIndexFlow.value = BooksIndexSnapshot(dataManager.booksById)
         pruneDeletedResults(dataManager)
         updateFlatItems(dataManager)
     }
@@ -500,7 +543,7 @@ class SearchViewModel : ViewModel() {
                         val mapped = withContext(Dispatchers.Default) {
                             bookResults.map {
                                 val hasEagerNass = it.nass.isNotEmpty()
-                                val snippet = if (hasEagerNass) {
+                                val snippetResult = if (hasEagerNass) {
                                     val stripped = it.nass.cleaningLineBreaks().stripSpanTags()
                                     val normalized = stripped.convertToArabicDigits()
                                     if (mode == SearchMode.NEAR) {
@@ -509,20 +552,16 @@ class SearchViewModel : ViewModel() {
                                         normalized.snippetAround(searchKeywords, contextLength = 60)
                                     }
                                 } else {
-                                    ""
-                                }
-
-                                if (snippet.isNotEmpty()) {
-                                    val packedId = (bookId.toLong() shl 32) or (it.id.toLong() and 0xFFFFFFFFL)
-                                    SearchHitResolver.putCachedSnippet(packedId, snippet)
+                                    com.maktabah.models.SnippetResult("")
                                 }
 
                                 SearchResult(
                                     bookId = bookId,
                                     contentId = it.id,
-                                    text = snippet,
+                                    text = snippetResult.text,
                                     page = it.page,
-                                    part = it.part
+                                    part = it.part,
+                                    remainingCount = snippetResult.remainingCount,
                                 )
                             }
                         }
@@ -623,7 +662,7 @@ class SearchViewModel : ViewModel() {
                                                             .map { it.trim() }
                                                             .filter { it.isNotEmpty() }
                                                         val effectiveDistance = if (_nearDistance.value <= 0) 10 else _nearDistance.value
-                                                        val snippet = if (_lastSearchMode.value == SearchMode.NEAR) {
+                                                        val snippetResult = if (_lastSearchMode.value == SearchMode.NEAR) {
                                                             normalized.snippetNear(searchKeywords, effectiveDistance, contextLength = 60)
                                                         } else {
                                                             normalized.snippetAround(searchKeywords, contextLength = 60)
@@ -633,9 +672,10 @@ class SearchViewModel : ViewModel() {
                                                             SearchResult(
                                                                 bookId = bkId,
                                                                 contentId = contentId,
-                                                                text = snippet,
+                                                                text = snippetResult.text,
                                                                 page = page,
-                                                                part = part
+                                                                part = part,
+                                                                remainingCount = snippetResult.remainingCount,
                                                             )
                                                         )
                                                     }

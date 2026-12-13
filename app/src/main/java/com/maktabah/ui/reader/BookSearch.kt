@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LinearProgressIndicator
@@ -25,6 +26,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -38,13 +40,17 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.maktabah.R
 import com.maktabah.models.FlashTarget
 import com.maktabah.models.SearchMode
+import com.maktabah.models.SnippetResult
+import com.maktabah.search.SearchHitResolver
 import com.maktabah.ui.common.InsetGroupedItem
+import com.maktabah.ui.common.RemainingCountBadge
 import com.maktabah.ui.common.consumeBottomSheetNestedScroll
 import com.maktabah.ui.common.fadingEdge
 import com.maktabah.ui.library.LibraryViewModel
@@ -57,6 +63,8 @@ import com.maktabah.utils.normalizeArabic
 import com.maktabah.utils.snippetAround
 import com.maktabah.utils.snippetNear
 import com.maktabah.utils.stripSpanTags
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -190,41 +198,88 @@ fun BookSearchSheet(
                                 dividerStartPadding = Dp.Hairline,
                             ) {
                                 Column(modifier = Modifier.fillMaxWidth()) {
+                                    val effectiveNear = if (nearDistance <= 0) 10 else nearDistance
+                                    val snippetResult by produceState<SnippetResult?>(
+                                        initialValue = null,
+                                        contentItem.nass,
+                                        searchKeywords,
+                                        searchMode,
+                                        effectiveNear,
+                                    ) {
+                                        value = withContext(Dispatchers.Default) {
+                                            val stripped = contentItem.nass.stripSpanTags()
+                                            val normalized = stripped.convertToArabicDigits()
+                                            if (searchMode == SearchMode.NEAR) {
+                                                normalized.snippetNear(searchKeywords, effectiveNear, contextLength = 60)
+                                            } else {
+                                                normalized.snippetAround(searchKeywords, contextLength = 60)
+                                            }
+                                        }
+                                    }
+                                    val packedId = (bookId.toLong() shl 32) or (contentItem.id.toLong() and 0xFFFFFFFFL)
+                                    var chapterTitle by remember(contentItem.id, bookId) {
+                                        mutableStateOf(SearchHitResolver.getCachedChapterTitle(packedId))
+                                    }
+                                    LaunchedEffect(contentItem.id, bookId, book?.archive) {
+                                        if (chapterTitle.isNullOrBlank()) {
+                                            SearchHitResolver.resolveChapterTitle(
+                                                context = context,
+                                                bookId = bookId,
+                                                contentId = contentItem.id,
+                                                archiveId = book?.archive ?: 0,
+                                            )?.let { chapterTitle = it }
+                                        }
+                                    }
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
                                         Text(
-                                            text = "ج${contentItem.part} ص${contentItem.page}".convertToArabicDigits(),
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.weight(1f),
+                                            text = chapterTitle ?: "-",
+                                            style = MaterialTheme.typography.titleMedium,
                                             textAlign = TextAlign.Start,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
                                         )
-                                    }
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    val displayText = remember(contentItem.nass, searchKeywords, searchMode, nearDistance) {
-                                        val stripped = contentItem.nass.stripSpanTags()
-                                        val normalized = stripped.convertToArabicDigits()
-                                        if (searchMode == SearchMode.NEAR) {
-                                            normalized.snippetNear(searchKeywords, nearDistance, contextLength = 60)
-                                        } else {
-                                            normalized.snippetAround(searchKeywords, contextLength = 60)
+                                        Spacer(modifier = Modifier.width(16.dp))
+                                        Text(
+                                            text = "ج${contentItem.part} ص${contentItem.page}".convertToArabicDigits(),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.secondary,
+                                            textAlign = TextAlign.Start,
+                                            maxLines = 1,
+                                        )
+                                        val remainingCount = snippetResult?.remainingCount ?: 0
+                                        if (remainingCount > 0) {
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            RemainingCountBadge(count = remainingCount)
                                         }
                                     }
-                                    val highlightedText = buildHighlightedText(
-                                        text = displayText,
-                                        searchKeywords = searchKeywords,
-                                        searchMode = searchMode,
-                                        nearDistance = nearDistance,
-                                    )
-                                    Text(
-                                        text = highlightedText,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        maxLines = 3,
-                                        textAlign = TextAlign.Start,
-                                        modifier = Modifier.fillMaxWidth(),
-                                    )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    val currentSnippet = snippetResult
+                                    if (currentSnippet != null) {
+                                        val highlightedText = buildHighlightedText(
+                                            text = currentSnippet.text,
+                                            searchKeywords = searchKeywords,
+                                            searchMode = searchMode,
+                                            nearDistance = effectiveNear,
+                                        )
+                                        Text(
+                                            text = highlightedText,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            maxLines = 3,
+                                            textAlign = TextAlign.Start,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                    } else {
+                                        Text(
+                                            text = "...",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            textAlign = TextAlign.Start,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                    }
                                 }
                             }
                         }

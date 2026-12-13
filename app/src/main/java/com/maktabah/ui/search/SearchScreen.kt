@@ -77,6 +77,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.maktabah.R
@@ -87,6 +88,7 @@ import com.maktabah.models.SearchResult
 import com.maktabah.ui.common.DonationIconButton
 import com.maktabah.ui.common.GroupedRecyclerView
 import com.maktabah.ui.common.InsetGroupedItem
+import com.maktabah.ui.common.RemainingCountBadge
 import com.maktabah.ui.common.fadingEdge
 import com.maktabah.ui.common.rememberGroupedListColors
 import com.maktabah.ui.library.LibraryViewModel
@@ -963,9 +965,18 @@ private fun SearchResultItemRow(
 ) {
     val context = LocalContext.current
     val packedId = (result.bookId.toLong() shl 32) or (result.contentId.toLong() and 0xFFFFFFFFL)
+    val cachedHit = remember(packedId, result.text, result.remainingCount, searchKeywords, searchMode, effectiveNearDistance) {
+        com.maktabah.search.SearchHitResolver.getCachedHit(packedId, searchKeywords, searchMode, effectiveNearDistance)
+    }
 
-    var snippetText by remember(packedId, result.text) {
-        mutableStateOf(result.text.ifEmpty { com.maktabah.search.SearchHitResolver.getCachedSnippet(packedId) ?: "" })
+    var snippetText by remember(packedId, result.text, searchKeywords, searchMode, effectiveNearDistance) {
+        mutableStateOf(result.text.ifEmpty { cachedHit?.snippet ?: "" })
+    }
+    var remainingCount by remember(packedId, result.text, result.remainingCount, searchKeywords, searchMode, effectiveNearDistance) {
+        mutableStateOf(if (result.text.isNotEmpty()) result.remainingCount else cachedHit?.remainingCount ?: 0)
+    }
+    var chapterTitle by remember(packedId, result.chapterTitle) {
+        mutableStateOf(result.chapterTitle ?: com.maktabah.search.SearchHitResolver.getCachedChapterTitle(packedId))
     }
 
     var highlightRanges by remember(packedId, snippetText, searchKeywords, searchMode, effectiveNearDistance) {
@@ -983,19 +994,25 @@ private fun SearchResultItemRow(
             }
         )
     }
-
-    LaunchedEffect(packedId, snippetText) {
-        if (snippetText.isEmpty()) {
-            val resolved = com.maktabah.search.SearchHitResolver.resolveSnippet(
+    LaunchedEffect(packedId, archiveId, searchKeywords, searchMode, effectiveNearDistance, result.text, result.remainingCount) {
+        if (snippetText.isEmpty() || chapterTitle.isNullOrBlank()) {
+            val resolved = com.maktabah.search.SearchHitResolver.resolveHit(
                 context = context,
                 bookId = result.bookId,
                 contentId = result.contentId,
                 archiveId = archiveId,
                 searchKeywords = searchKeywords,
                 mode = searchMode,
-                nearDistance = effectiveNearDistance
+                nearDistance = effectiveNearDistance,
+                cachedSnippet = result.text.takeIf { it.isNotEmpty() }?.let {
+                    com.maktabah.models.SnippetResult(it, result.remainingCount)
+                },
             )
-            snippetText = resolved
+            resolved?.let {
+                snippetText = it.snippet
+                remainingCount = it.remainingCount
+                chapterTitle = it.chapterTitle
+            }
         }
     }
 
@@ -1033,20 +1050,12 @@ private fun SearchResultItemRow(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = bookName,
+                    text = bookName + " — " + chapterTitle,
                     style = MaterialTheme.typography.titleMedium,
                     textAlign = TextAlign.Start,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
-                )
-                Spacer(modifier = Modifier.width(16.dp))
-                Text(
-                    text = formattedPage,
-                    style = MaterialTheme.typography.bodySmall,
-                    textAlign = TextAlign.Start,
-                    maxLines = 1,
-                    color = MaterialTheme.colorScheme.secondary
                 )
             }
             Spacer(modifier = Modifier.height(4.dp))
