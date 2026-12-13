@@ -31,9 +31,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyItemScope
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -80,7 +78,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.maktabah.R
@@ -91,9 +88,6 @@ import com.maktabah.models.BookResultGroup
 import com.maktabah.models.SearchResult
 import com.maktabah.ui.common.DonationIconButton
 import com.maktabah.ui.common.GroupedRecyclerView
-import com.maktabah.ui.common.InsetGroupedItem
-import com.maktabah.ui.common.RemainingCountBadge
-import com.maktabah.ui.common.SwipeToDeleteBox
 import com.maktabah.ui.common.fadingBottomEdge
 import com.maktabah.ui.common.rememberGroupedListColors
 import com.maktabah.ui.library.LibraryViewModel
@@ -968,17 +962,23 @@ private fun SearchResultsOverlay(
                         },
                         contentType = { "search_result" },
                     ) { index ->
-                        SearchResultItemRow(
+                        val result = group.results[index]
+                        SearchResultRow(
+                            bookId = result.bookId,
+                            contentId = result.contentId,
+                            archiveId = group.archiveId,
                             index = index,
                             lastIndex = group.results.lastIndex,
-                            result = group.results[index],
-                            archiveId = group.archiveId,
                             searchKeywords = searchKeywords,
                             searchMode = searchMode,
-                            effectiveNearDistance = effectiveNearDistance,
-                            finalQuery = finalQuery,
-                            onSelect = onSelect,
-                            onDelete = { onDeleteResult(group.results[index]) },
+                            nearDistance = effectiveNearDistance,
+                            part = result.part,
+                            page = result.page,
+                            cachedSnippet = result.text,
+                            cachedRemainingCount = result.remainingCount,
+                            cachedChapterTitle = result.chapterTitle,
+                            onClick = { onSelect(result.bookId, result.contentId, null, null, finalQuery) },
+                            onDelete = { onDeleteResult(result) },
                             canStartSwipe = { !listState.isScrollInProgress },
                         )
                     }
@@ -987,175 +987,6 @@ private fun SearchResultsOverlay(
                             Spacer(modifier = Modifier.fillMaxWidth().height(20.dp))
                         }
                     }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun LazyItemScope.SearchResultItemRow(
-    index: Int,
-    lastIndex: Int,
-    result: SearchResult,
-    archiveId: Int,
-    searchKeywords: List<String>,
-    searchMode: SearchMode,
-    effectiveNearDistance: Int,
-    finalQuery: String,
-    onSelect: (bookId: Int, contentId: Int, page: Int?, part: Int?, query: String) -> Unit,
-    onDelete: () -> Unit,
-    canStartSwipe: () -> Boolean,
-) {
-    val context = LocalContext.current
-    val packedId = (result.bookId.toLong() shl 32) or (result.contentId.toLong() and 0xFFFFFFFFL)
-    val cachedHit = remember(packedId, result.text, result.remainingCount, searchKeywords, searchMode, effectiveNearDistance) {
-        com.maktabah.search.SearchHitResolver.getCachedHit(packedId, searchKeywords, searchMode, effectiveNearDistance)
-    }
-
-    var snippetText by remember(packedId, result.text, searchKeywords, searchMode, effectiveNearDistance) {
-        mutableStateOf(result.text.ifEmpty { cachedHit?.snippet ?: "" })
-    }
-    var remainingCount by remember(packedId, result.text, result.remainingCount, searchKeywords, searchMode, effectiveNearDistance) {
-        mutableStateOf(if (result.text.isNotEmpty()) result.remainingCount else cachedHit?.remainingCount ?: 0)
-    }
-    var chapterTitle by remember(packedId, result.chapterTitle) {
-        mutableStateOf(result.chapterTitle ?: com.maktabah.search.SearchHitResolver.getCachedChapterTitle(packedId))
-    }
-
-    var highlightRanges by remember(packedId, snippetText, searchKeywords, searchMode, effectiveNearDistance) {
-        mutableStateOf(
-            if (snippetText.isNotEmpty()) {
-                com.maktabah.search.SearchHitResolver.getCachedHighlightRanges(
-                    packedId = packedId,
-                    text = snippetText,
-                    searchKeywords = searchKeywords,
-                    mode = searchMode,
-                    nearDistance = effectiveNearDistance,
-                )
-            } else {
-                emptyList()
-            }
-        )
-    }
-    LaunchedEffect(packedId, archiveId, searchKeywords, searchMode, effectiveNearDistance, result.text, result.remainingCount) {
-        if (snippetText.isEmpty() || chapterTitle.isNullOrBlank()) {
-            val resolved = com.maktabah.search.SearchHitResolver.resolveHit(
-                context = context,
-                bookId = result.bookId,
-                contentId = result.contentId,
-                archiveId = archiveId,
-                searchKeywords = searchKeywords,
-                mode = searchMode,
-                nearDistance = effectiveNearDistance,
-                cachedSnippet = result.text.takeIf { it.isNotEmpty() }?.let {
-                    com.maktabah.models.SnippetResult(it, result.remainingCount)
-                },
-            )
-            resolved?.let {
-                snippetText = it.snippet
-                remainingCount = it.remainingCount
-                chapterTitle = it.chapterTitle
-            }
-        }
-    }
-
-    LaunchedEffect(packedId, snippetText, searchKeywords, searchMode, effectiveNearDistance) {
-        if (snippetText.isNotEmpty() && highlightRanges == null) {
-            highlightRanges = com.maktabah.search.SearchHitResolver.resolveHighlightRanges(
-                packedId = packedId,
-                text = snippetText,
-                searchKeywords = searchKeywords,
-                mode = searchMode,
-                nearDistance = effectiveNearDistance,
-            )
-        }
-    }
-
-    val formattedPage = remember(result.part, result.page) {
-        "ج ${result.part} — ص ${result.page}".convertToArabicDigits()
-    }
-
-    val onClick = remember(result.bookId, result.contentId, finalQuery, onSelect) {
-        { onSelect(result.bookId, result.contentId, null, null, finalQuery) }
-    }
-
-    val shape = when {
-        index == 0 && lastIndex == 0 -> RoundedCornerShape(30.dp)
-        index == 0 -> RoundedCornerShape(topStart = 30.dp, topEnd = 30.dp)
-        index == lastIndex -> RoundedCornerShape(bottomStart = 30.dp, bottomEnd = 30.dp)
-        else -> RoundedCornerShape(0.dp)
-    }
-
-    SwipeToDeleteBox(
-        onDismiss = onDelete,
-        modifier = Modifier.animateItem(),
-        canStartSwipe = canStartSwipe,
-        backgroundModifier = Modifier.padding(horizontal = 16.dp),
-        shape = shape,
-        revealedWidthOffset = 16.dp,
-        contentDescription = stringResource(R.string.reader_ann_editor_delete),
-        iconSize = 38.dp,
-    ) {
-        InsetGroupedItem(
-            index = index,
-            lastIndex = lastIndex,
-            onClick = onClick,
-            color = MaterialTheme.colorScheme.surface,
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-            dividerStartPadding = Dp.Hairline,
-        ) {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                if (snippetText.isNotEmpty()) {
-                    val highlightedText = remember(snippetText, highlightRanges) {
-                        buildHighlightedAnnotatedString(
-                            text = snippetText,
-                            ranges = highlightRanges ?: emptyList(),
-                        )
-                    }
-                    Text(
-                        text = highlightedText,
-                        style = MaterialTheme.typography.bodyMedium,
-                        lineHeight = 22.sp,
-                        maxLines = 3,
-                        textAlign = TextAlign.Start,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                } else {
-                    Text(
-                        text = "...",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
-                        maxLines = 1,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-                Spacer(modifier = Modifier.height(4.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = chapterTitle ?: "-",
-                        style = MaterialTheme.typography.bodyMedium,
-                        textAlign = TextAlign.Start,
-                        maxLines = 1,
-                        color = MaterialTheme.colorScheme.secondary,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-                    Text(
-                        text = formattedPage,
-                        style = MaterialTheme.typography.bodySmall,
-                        textAlign = TextAlign.Start,
-                        maxLines = 1,
-                        color = MaterialTheme.colorScheme.secondary,
-                        modifier = Modifier.padding(start = 8.dp)
-                    )
-                }
-                if (remainingCount > 0) {
-                    Spacer(modifier = Modifier.width(28.dp))
-                    RemainingCountBadge(count = remainingCount)
                 }
             }
         }
