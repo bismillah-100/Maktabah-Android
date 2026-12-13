@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyItemScope
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -92,6 +93,7 @@ import com.maktabah.ui.common.DonationIconButton
 import com.maktabah.ui.common.GroupedRecyclerView
 import com.maktabah.ui.common.InsetGroupedItem
 import com.maktabah.ui.common.RemainingCountBadge
+import com.maktabah.ui.common.SwipeToDeleteBox
 import com.maktabah.ui.common.fadingBottomEdge
 import com.maktabah.ui.common.rememberGroupedListColors
 import com.maktabah.ui.library.LibraryViewModel
@@ -263,7 +265,15 @@ fun SearchScreen(
                             onSelect = onNavigateToReader,
                             bottomPadding = bottomPadding,
                             onOpenSavedResults = { viewModel.setShowSavedResults(true) },
-                            onSaveResults = { showResultWriter = true }
+                            onSaveResults = { showResultWriter = true },
+                            onDeleteResult = { result ->
+                                val isLastItem = results.size == 1
+                                viewModel.removeResult(result)
+                                if (isLastItem) {
+                                    query = ""
+                                    onClearContentSearchQuery()
+                                }
+                            }
                         )
                     }
 
@@ -774,7 +784,8 @@ private fun SearchResultsOverlay(
     onSelect: (Int, Int?, Int?, Int?, String?) -> Unit,
     bottomPadding: Dp,
     onOpenSavedResults: () -> Unit,
-    onSaveResults: () -> Unit
+    onSaveResults: () -> Unit,
+    onDeleteResult: (SearchResult) -> Unit
 ) {
     var isSearchFocused by remember { mutableStateOf(false) }
 
@@ -967,6 +978,8 @@ private fun SearchResultsOverlay(
                             effectiveNearDistance = effectiveNearDistance,
                             finalQuery = finalQuery,
                             onSelect = onSelect,
+                            onDelete = { onDeleteResult(group.results[index]) },
+                            canStartSwipe = { !listState.isScrollInProgress },
                         )
                     }
                     if (groupIndex != groups.lastIndex) {
@@ -981,7 +994,7 @@ private fun SearchResultsOverlay(
 }
 
 @Composable
-private fun SearchResultItemRow(
+private fun LazyItemScope.SearchResultItemRow(
     index: Int,
     lastIndex: Int,
     result: SearchResult,
@@ -990,7 +1003,9 @@ private fun SearchResultItemRow(
     searchMode: SearchMode,
     effectiveNearDistance: Int,
     finalQuery: String,
-    onSelect: (bookId: Int, contentId: Int, page: Int?, part: Int?, query: String) -> Unit
+    onSelect: (bookId: Int, contentId: Int, page: Int?, part: Int?, query: String) -> Unit,
+    onDelete: () -> Unit,
+    canStartSwipe: () -> Boolean,
 ) {
     val context = LocalContext.current
     val packedId = (result.bookId.toLong() shl 32) or (result.contentId.toLong() and 0xFFFFFFFFL)
@@ -1065,46 +1080,59 @@ private fun SearchResultItemRow(
         { onSelect(result.bookId, result.contentId, null, null, finalQuery) }
     }
 
-    InsetGroupedItem(
-        index = index,
-        lastIndex = lastIndex,
-        onClick = onClick,
-        color = MaterialTheme.colorScheme.surface,
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-        dividerStartPadding = Dp.Hairline,
+    val shape = when {
+        index == 0 && lastIndex == 0 -> RoundedCornerShape(30.dp)
+        index == 0 -> RoundedCornerShape(topStart = 30.dp, topEnd = 30.dp)
+        index == lastIndex -> RoundedCornerShape(bottomStart = 30.dp, bottomEnd = 30.dp)
+        else -> RoundedCornerShape(0.dp)
+    }
+
+    SwipeToDeleteBox(
+        onDismiss = onDelete,
+        modifier = Modifier.animateItem(),
+        canStartSwipe = canStartSwipe,
+        backgroundModifier = Modifier.padding(horizontal = 16.dp),
+        shape = shape,
+        revealedWidthOffset = 16.dp,
+        contentDescription = stringResource(R.string.reader_ann_editor_delete),
+        iconSize = 38.dp,
     ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
-            if (snippetText.isNotEmpty()) {
-                val highlightedText = remember(snippetText, highlightRanges) {
-                    buildHighlightedAnnotatedString(
-                        text = snippetText,
-                        ranges = highlightRanges ?: emptyList(),
+        InsetGroupedItem(
+            index = index,
+            lastIndex = lastIndex,
+            onClick = onClick,
+            color = MaterialTheme.colorScheme.surface,
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            dividerStartPadding = Dp.Hairline,
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                if (snippetText.isNotEmpty()) {
+                    val highlightedText = remember(snippetText, highlightRanges) {
+                        buildHighlightedAnnotatedString(
+                            text = snippetText,
+                            ranges = highlightRanges ?: emptyList(),
+                        )
+                    }
+                    Text(
+                        text = highlightedText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        lineHeight = 22.sp,
+                        maxLines = 3,
+                        textAlign = TextAlign.Start,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else {
+                    Text(
+                        text = "...",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
+                        maxLines = 1,
+                        modifier = Modifier.fillMaxWidth()
                     )
                 }
-                Text(
-                    text = highlightedText,
-                    style = MaterialTheme.typography.bodyMedium,
-                    lineHeight = 22.sp,
-                    maxLines = 3,
-                    textAlign = TextAlign.Start,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            } else {
-                Text(
-                    text = "...",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
-                    maxLines = 1,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-            Spacer(modifier = Modifier.height(4.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+                Spacer(modifier = Modifier.height(4.dp))
                 Row(
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(

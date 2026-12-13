@@ -339,6 +339,20 @@ class SearchViewModel : ViewModel() {
         _showSavedResults.value = show
     }
 
+    fun removeResult(result: SearchResult) {
+        filterJob?.cancel()
+        val matches: (SearchResult) -> Boolean = {
+            it.bookId == result.bookId && it.contentId == result.contentId
+        }
+        val updatedResults = _searchResults.value.filterNot(matches)
+        if (updatedResults.isEmpty()) {
+            clearResults()
+            return
+        }
+        _searchResults.value = updatedResults
+        _filteredSearchResults.value = _filteredSearchResults.value.filterNot(matches)
+    }
+
     fun clearResults() {
         _searchResults.value = emptyList()
         _bookFilter.value = ""
