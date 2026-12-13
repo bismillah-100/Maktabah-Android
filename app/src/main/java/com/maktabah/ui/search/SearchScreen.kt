@@ -1029,7 +1029,7 @@ private fun SearchResultItemRow(
     }
 
     val formattedPage = remember(result.part, result.page) {
-        "ج${result.part} ص${result.page}".convertToArabicDigits()
+        "ج ${result.part} — ص ${result.page}".convertToArabicDigits()
     }
 
     val onClick = remember(result.bookId, result.contentId, finalQuery, onSelect) {
@@ -1069,9 +1069,10 @@ private fun SearchResultItemRow(
                 Text(
                     text = highlightedText,
                     style = MaterialTheme.typography.bodyMedium,
+                    lineHeight = 22.sp,
                     maxLines = 3,
                     textAlign = TextAlign.Start,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth(),
                 )
             } else {
                 Text(
@@ -1081,6 +1082,38 @@ private fun SearchResultItemRow(
                     maxLines = 1,
                     modifier = Modifier.fillMaxWidth()
                 )
+            }
+            Spacer(modifier = Modifier.height(4.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = chapterTitle ?: "-",
+                        style = MaterialTheme.typography.bodyMedium,
+                        textAlign = TextAlign.Start,
+                        maxLines = 1,
+                        color = MaterialTheme.colorScheme.secondary,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    Text(
+                        text = formattedPage,
+                        style = MaterialTheme.typography.bodySmall,
+                        textAlign = TextAlign.Start,
+                        maxLines = 1,
+                        color = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.padding(start = 8.dp)
+                    )
+                }
+                if (remainingCount > 0) {
+                    Spacer(modifier = Modifier.width(28.dp))
+                    RemainingCountBadge(count = remainingCount)
+                }
             }
         }
     }
