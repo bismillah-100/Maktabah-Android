@@ -150,6 +150,18 @@ fun Modifier.fadingEdge(
 )
 
 /**
+ * Bottom-only fading edge, driven by [LazyListState].
+ */
+fun Modifier.fadingBottomEdge(
+    listState: LazyListState,
+    fade: Dp = 48.dp,
+): Modifier = fadingEdge(
+    canScrollForward = { listState.canScrollForward },
+    topPad = 0.dp,
+    bottomFade = fade,
+)
+
+/**
  * A reusable Composable for grouped lists using Android RecyclerView.
  * Handles common setup like RTL, focus clearing, item animator, fading edges, and decorations.
  */

@@ -12,6 +12,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -65,6 +66,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -84,12 +86,13 @@ import com.maktabah.R
 import com.maktabah.models.CategoryData
 import com.maktabah.models.FlatLibraryItem
 import com.maktabah.models.SearchMode
+import com.maktabah.models.BookResultGroup
 import com.maktabah.models.SearchResult
 import com.maktabah.ui.common.DonationIconButton
 import com.maktabah.ui.common.GroupedRecyclerView
 import com.maktabah.ui.common.InsetGroupedItem
 import com.maktabah.ui.common.RemainingCountBadge
-import com.maktabah.ui.common.fadingEdge
+import com.maktabah.ui.common.fadingBottomEdge
 import com.maktabah.ui.common.rememberGroupedListColors
 import com.maktabah.ui.library.LibraryViewModel
 import com.maktabah.ui.search.savedresults.ResultWriterSheet
@@ -113,7 +116,7 @@ fun SearchScreen(
     val focusRequester = remember { FocusRequester() }
 
     val results by viewModel.searchResults.collectAsState()
-    val filteredResults by viewModel.filteredSearchResults.collectAsState()
+    val groupedResults by viewModel.groupedSearchResults.collectAsState()
     val bookFilter by viewModel.bookFilter.collectAsState()
     val lastSearchQuery by viewModel.lastSearchQuery.collectAsState()
     val lastSearchMode by viewModel.lastSearchMode.collectAsState()
@@ -246,7 +249,7 @@ fun SearchScreen(
                         modifier = Modifier.fillMaxSize(),
                     ) {
                         SearchResultsOverlay(
-                            filteredResults = filteredResults,
+                            groups = groupedResults,
                             query = lastSearchQuery,
                             searchMode = lastSearchMode,
                             nearDistance = nearDistance,
@@ -259,7 +262,6 @@ fun SearchScreen(
                             },
                             onSelect = onNavigateToReader,
                             bottomPadding = bottomPadding,
-                            libraryViewModel = libraryViewModel,
                             onOpenSavedResults = { viewModel.setShowSavedResults(true) },
                             onSaveResults = { showResultWriter = true }
                         )
@@ -759,10 +761,10 @@ private fun SearchFilterList(
 }
 
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 private fun SearchResultsOverlay(
-    filteredResults: List<SearchResult>,
+    groups: List<BookResultGroup>,
     query: String,
     searchMode: SearchMode,
     nearDistance: Int,
@@ -771,7 +773,6 @@ private fun SearchResultsOverlay(
     onClearResults: () -> Unit,
     onSelect: (Int, Int?, Int?, Int?, String?) -> Unit,
     bottomPadding: Dp,
-    libraryViewModel: LibraryViewModel,
     onOpenSavedResults: () -> Unit,
     onSaveResults: () -> Unit
 ) {
@@ -908,7 +909,14 @@ private fun SearchResultsOverlay(
                 query
             }
         }
-        val fallbackBookName = stringResource(R.string.library_fallback_book_name)
+        val backgroundColor = MaterialTheme.colorScheme.background
+        val headerBackgroundBrush = remember(backgroundColor) {
+            Brush.verticalGradient(
+                0.0f to backgroundColor,
+                0.65f to backgroundColor,   // area teks: item tertutup penuh
+                1.0f to Color.Transparent,  // zona fade di padding bawah header
+            )
+        }
 
         CompositionLocalProvider(
             LocalLayoutDirection provides LayoutDirection.Rtl,
@@ -917,33 +925,55 @@ private fun SearchResultsOverlay(
                 state = listState,
                 modifier = Modifier
                     .fillMaxSize()
-                    .fadingEdge(listState, padding.calculateTopPadding()),
+                    .padding(top = padding.calculateTopPadding())
+                    .fadingBottomEdge(listState, bottomPadding + 16.dp),
                 contentPadding = PaddingValues(
-                    top = padding.calculateTopPadding() + 8.dp,
-                    bottom = bottomPadding + 16.dp
+                    top = 0.dp,
+                    bottom = bottomPadding + 16.dp,
                 ),
             ) {
-                items(
-                    count = filteredResults.size,
-                    key = { (filteredResults[it].bookId.toLong() shl 32) or (filteredResults[it].contentId.toLong() and 0xFFFFFFFFL) },
-                ) { index ->
-                    val result = filteredResults[index]
-                    val book = libraryViewModel.dataManager.booksById[result.bookId]
-                    val bookName = book?.name ?: fallbackBookName
-                    val archiveId = book?.archive ?: 0
-
-                    SearchResultItemRow(
-                        index = index,
-                        lastIndex = filteredResults.lastIndex,
-                        result = result,
-                        bookName = bookName,
-                        archiveId = archiveId,
-                        searchKeywords = searchKeywords,
-                        searchMode = searchMode,
-                        effectiveNearDistance = effectiveNearDistance,
-                        finalQuery = finalQuery,
-                        onSelect = onSelect
-                    )
+                groups.forEachIndexed { groupIndex, group ->
+                    stickyHeader(
+                        key = "book-header-${group.bookId}",
+                        contentType = "book_header",
+                    ) {
+                        Text(
+                            text = group.bookName,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onBackground,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(headerBackgroundBrush)
+                                .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 16.dp)
+                        )
+                    }
+                    items(
+                        count = group.results.size,
+                        key = { index ->
+                            val result = group.results[index]
+                            (result.bookId.toLong() shl 32) or (result.contentId.toLong() and 0xFFFFFFFFL)
+                        },
+                        contentType = { "search_result" },
+                    ) { index ->
+                        SearchResultItemRow(
+                            index = index,
+                            lastIndex = group.results.lastIndex,
+                            result = group.results[index],
+                            archiveId = group.archiveId,
+                            searchKeywords = searchKeywords,
+                            searchMode = searchMode,
+                            effectiveNearDistance = effectiveNearDistance,
+                            finalQuery = finalQuery,
+                            onSelect = onSelect,
+                        )
+                    }
+                    if (groupIndex != groups.lastIndex) {
+                        item(key = "book-gap-${group.bookId}", contentType = "book_gap") {
+                            Spacer(modifier = Modifier.fillMaxWidth().height(20.dp))
+                        }
+                    }
                 }
             }
         }
@@ -955,7 +985,6 @@ private fun SearchResultItemRow(
     index: Int,
     lastIndex: Int,
     result: SearchResult,
-    bookName: String,
     archiveId: Int,
     searchKeywords: List<String>,
     searchMode: SearchMode,
@@ -1045,20 +1074,6 @@ private fun SearchResultItemRow(
         dividerStartPadding = Dp.Hairline,
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = bookName + " — " + chapterTitle,
-                    style = MaterialTheme.typography.titleMedium,
-                    textAlign = TextAlign.Start,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-            Spacer(modifier = Modifier.height(4.dp))
             if (snippetText.isNotEmpty()) {
                 val highlightedText = remember(snippetText, highlightRanges) {
                     buildHighlightedAnnotatedString(
